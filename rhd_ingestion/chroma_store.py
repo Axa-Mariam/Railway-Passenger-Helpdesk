@@ -1,124 +1,77 @@
-"""
-RHD Vector Storage Module (ChromaDB Integration)
-Loads final_chunks.json, generates embeddings, and indexes into a persistent ChromaDB database.
-Supports both English and Hindi vector similarity search.
-"""
+"""Store and query railway policy chunks in ChromaDB."""
+from __future__ import annotations
 
 import os
-import sys
-import json
-import logging
 from pathlib import Path
-from typing import List, Dict, Any, Optional
-
+from typing import Dict, List
 import chromadb
-from chromadb.utils import embedding_functions
 
-CURRENT_DIR = Path(__file__).resolve().parent
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger("rhd_chroma")
+DEFAULT_CHROMA_DIR = Path("rhd_ingestion/chroma_db")
+DEFAULT_COLLECTION = "railway_circulars"
 
 
 def get_chroma_collection(
-    db_path: Optional[str] = None,
-    collection_name: str = "railway_passenger_rules"
+    persist_dir: str | Path = DEFAULT_CHROMA_DIR,
+    collection_name: str = DEFAULT_COLLECTION,
 ):
-    """
-    Initializes a persistent ChromaDB collection.
-    Uses Chroma's bundled all-MiniLM-L6-v2 ONNX embedding function (fast, local, free, zero-config).
-    """
-    if db_path is None:
-        db_path = str(CURRENT_DIR / "chroma_db")
-
-    client = chromadb.PersistentClient(path=db_path)
-    embedding_fn = embedding_functions.DefaultEmbeddingFunction()
-    
-    collection = client.get_or_create_collection(
-        name=collection_name,
-        embedding_function=embedding_fn,
-        metadata={"hnsw:space": "cosine"}
-    )
-    return collection
+    store_path = Path(os.getenv("CHROMA_PERSIST_DIR", str(persist_dir)))
+    store_path.mkdir(parents=True, exist_ok=True)
+    client = chromadb.PersistentClient(path=str(store_path))
+    col_name = os.getenv("CHROMA_COLLECTION_NAME", collection_name)
+    return client.get_or_create_collection(name=col_name)
 
 
-def push_chunks_to_chroma(
-    chunks_path: Optional[str] = None,
-    db_path: Optional[str] = None,
-    collection_name: str = "railway_passenger_rules",
-    batch_size: int = 50
+def sync_chunks_to_chroma(
+    chunks: List[Dict[str, object]],
+    persist_dir: str | Path = DEFAULT_CHROMA_DIR,
+    collection_name: str = DEFAULT_COLLECTION,
 ) -> int:
-    """
-    Reads chunks and upserts them into ChromaDB in batches.
-    """
-    if chunks_path is None:
-        chunks_path = str(CURRENT_DIR / "output" / "final_chunks.json")
-    if db_path is None:
-        db_path = str(CURRENT_DIR / "chroma_db")
+    collection = get_chroma_collection(persist_dir=persist_dir, collection_name=collection_name)
+    if not chunks:
+        return 0
 
-    chunks_file = Path(chunks_path)
-    if not chunks_file.exists():
-        raise FileNotFoundError(f"Chunks file not found at: {chunks_file}. Run run_pipeline.py first.")
-
-    with open(chunks_file, "r", encoding="utf-8") as f:
-        chunks: List[Dict[str, Any]] = json.load(f)
-
-    logger.info(f"Loaded {len(chunks)} chunks from {chunks_file}")
-    collection = get_chroma_collection(db_path=db_path, collection_name=collection_name)
-
-    ids = []
-    documents = []
+    ids = [str(item["id"]) for item in chunks]
+    documents = [str(item["text"]) for item in chunks]
     metadatas = []
-
-    for c in chunks:
-        ids.append(c["id"])
-        documents.append(c["text"])
-        meta = c["metadata"].copy()
-        if meta.get("page") is None:
-            meta["page"] = -1
-        metadatas.append(meta)
-
-    total_added = 0
-    for i in range(0, len(chunks), batch_size):
-        b_ids = ids[i:i + batch_size]
-        b_docs = documents[i:i + batch_size]
-        b_metas = metadatas[i:i + batch_size]
-
-        collection.upsert(
-            ids=b_ids,
-            documents=b_docs,
-            metadatas=b_metas
+    for item in chunks:
+        page_val = item.get("page")
+        metadatas.append(
+            {
+                "source": str(item.get("source", "unknown")),
+                "page": -1 if page_val is None else int(page_val),
+            }
         )
-        total_added += len(b_ids)
-        logger.info(f"  Upserted {total_added}/{len(chunks)} chunks into ChromaDB...")
 
-    logger.info(f"SUCCESS: {total_added} vectors indexed in ChromaDB at {db_path} (Collection: '{collection_name}')")
-    return total_added
+    collection.upsert(ids=ids, documents=documents, metadatas=metadatas)
+    return len(chunks)
 
 
-def search_chroma(
-    query: str,
-    k: int = 3,
-    language_filter: Optional[str] = None,
-    db_path: Optional[str] = None,
-    collection_name: str = "railway_passenger_rules"
-):
-    """
-    Performs cosine similarity search on the ChromaDB collection.
-    """
-    if db_path is None:
-        db_path = str(CURRENT_DIR / "chroma_db")
+def query_chroma(
+    query_text: str,
+    top_k: int = 5,
+    persist_dir: str | Path = DEFAULT_CHROMA_DIR,
+    collection_name: str = DEFAULT_COLLECTION,
+) -> List[Dict[str, object]]:
+    collection = get_chroma_collection(persist_dir=persist_dir, collection_name=collection_name)
+    res = collection.query(query_texts=[query_text], n_results=top_k)
 
-    collection = get_chroma_collection(db_path=db_path, collection_name=collection_name)
-    where_clause = {"language": language_filter} if language_filter else None
+    docs = (res.get("documents") or [[]])[0]
+    metas = (res.get("metadatas") or [[]])[0]
+    dists = (res.get("distances") or [[]])[0]
 
-    results = collection.query(
-        query_texts=[query],
-        n_results=k,
-        where=where_clause
-    )
+    results: List[Dict[str, object]] = []
+    for idx, doc_text in enumerate(docs):
+        meta = metas[idx] if idx < len(metas) and metas[idx] else {}
+        raw_page = meta.get("page")
+        page = None if raw_page in (None, -1) else raw_page
+        dist = dists[idx] if idx < len(dists) else None
+        results.append(
+            {
+                "source": meta.get("source", "unknown"),
+                "page": page,
+                "text": doc_text,
+                "distance": dist,
+            }
+        )
     return results
-
-
-if __name__ == "__main__":
-    push_chunks_to_chroma()
